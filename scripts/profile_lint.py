@@ -31,7 +31,8 @@ RULES = {
     "GH005": ("warn", "no README"),
 }
 
-USER_AGENT = "profile-lint/0.1.1 (+https://github.com/Gamttae/agent-skill-profile-lint)"
+VERSION = "0.2.0"
+USER_AGENT = "profile-lint/" + VERSION + " (+https://github.com/Gamttae/agent-skill-profile-lint)"
 
 
 class GitHubError(Exception):
@@ -74,7 +75,10 @@ def next_link(headers):
     link = headers.get("Link") or ""
     for part in link.split(","):
         section = part.split(";")
-        if len(section) == 2 and 'rel="next"' in section[1]:
+        if len(section) < 2:
+            continue
+        params = [x.strip().replace(" ", "") for x in section[1:]]
+        if 'rel="next"' in params or "rel=next" in params:
             return section[0].strip().strip("<>")
     return None
 
@@ -168,14 +172,26 @@ def lint_repo(repo):
     return findings
 
 
-def lint_profile(user, token=None, check_readme=False, include_forks=False):
-    """Audit a whole profile. Returns (repo_count, findings)."""
+def lint_profile(user, token=None, check_readme=False, include_forks=False,
+                 include_profile_repo=False, skipped=None):
+    """Audit a whole profile. Returns (repo_count, findings).
+
+    The user's profile repo (named like the user) is skipped unless
+    include_profile_repo is set: it conventionally has no About text or
+    topics. When a list is passed as `skipped`, every check that could not
+    run is appended to it as "<repo>: <rule>", so the caller can tell
+    "no empty repos" from "not checked".
+    """
+    if skipped is None:
+        skipped = []
     repo_count = 0
     findings = []
     for repo in iter_repos(user, token):
         if repo.get("fork") and not include_forks:
             continue
         if repo.get("archived"):
+            continue
+        if not include_profile_repo and (repo.get("name") or "").lower() == user.lower():
             continue
         repo_count += 1
         findings.extend(lint_repo(repo))
@@ -189,6 +205,7 @@ def lint_profile(user, token=None, check_readme=False, include_forks=False):
                     file=sys.stderr,
                 )
                 empty = False
+                skipped.append("%s: GH004" % repo.get("name", "?"))
             if empty:
                 severity, message = RULES["GH004"]
                 findings.append(
@@ -202,6 +219,7 @@ def lint_profile(user, token=None, check_readme=False, include_forks=False):
         if check_readme:
             readme = has_readme(repo.get("full_name", ""), token)
             if readme is None:
+                skipped.append("%s: GH005" % repo.get("name", "?"))
                 print(
                     "profile-lint: warning: README check failed for %s"
                     % repo.get("name", "?"),
@@ -220,7 +238,7 @@ def lint_profile(user, token=None, check_readme=False, include_forks=False):
     return repo_count, findings
 
 
-def render_text(user, repo_count, findings):
+def render_text(user, repo_count, findings, skipped=()):
     """Render findings as an aligned table plus a one-line summary."""
     lines = []
     if findings:
@@ -235,16 +253,23 @@ def render_text(user, repo_count, findings):
         "%s: %d repos checked, %d clean, %d findings"
         % (user, repo_count, clean, len(findings))
     )
+    if skipped:
+        lines.append(
+            "%d checks could not run (%s). Absence of GH004/GH005 for these repos is unknown."
+            % (len(skipped), ", ".join(skipped))
+        )
     return "\n".join(lines)
 
 
-def summary_dict(user, repo_count, findings):
+def summary_dict(user, repo_count, findings, skipped=()):
     """Machine-readable summary for --json output."""
     return {
         "user": user,
         "repos_checked": repo_count,
         "repos_clean": repo_count - len({f["repo"] for f in findings}),
         "findings": len(findings),
+        "checks_skipped": len(skipped),
+        "skipped": list(skipped),
     }
 
 
@@ -268,7 +293,13 @@ def main(argv=None):
     parser.add_argument(
         "--forks", action="store_true", help="include forked repos (skipped by default)"
     )
+    parser.add_argument(
+        "--include-profile-repo",
+        action="store_true",
+        help="also lint the repo named like the user (skipped by default)",
+    )
     args = parser.parse_args(argv)
+    skipped = []
 
     try:
         repo_count, findings = lint_profile(
@@ -276,6 +307,8 @@ def main(argv=None):
             token=args.token,
             check_readme=args.readme,
             include_forks=args.forks,
+            include_profile_repo=args.include_profile_repo,
+            skipped=skipped,
         )
     except GitHubError as exc:
         print("profile-lint: %s" % exc, file=sys.stderr)
@@ -285,14 +318,14 @@ def main(argv=None):
         print(
             json.dumps(
                 {
-                    "summary": summary_dict(args.user, repo_count, findings),
+                    "summary": summary_dict(args.user, repo_count, findings, skipped),
                     "findings": findings,
                 },
                 indent=2,
             )
         )
     else:
-        print(render_text(args.user, repo_count, findings))
+        print(render_text(args.user, repo_count, findings, skipped))
     return 1 if findings else 0
 
 
