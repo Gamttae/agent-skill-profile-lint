@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""profile-lint: audit every public repo on a GitHub profile.
+
+Checks the metadata a visitor sees first: description, topics,
+license, README, and repos that were created but never pushed to.
+
+Zero dependencies. Works with the standard library only.
+
+Usage:
+    python scripts/profile_lint.py <github-username>
+    python scripts/profile_lint.py <github-username> --json
+    GITHUB_TOKEN=ghp_... python scripts/profile_lint.py <user> --readme
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+API = "https://api.github.com"
+
+RULES = {
+    "PL001": ("warn", "no description"),
+    "PL002": ("warn", "no topics"),
+    "PL003": ("warn", "no license"),
+    "PL004": ("error", "repository is empty (no commits)"),
+    "PL005": ("warn", "no README"),
+}
+
+USER_AGENT = "profile-lint/0.1.0 (+https://github.com/Gamttae/agent-skill-profile-lint)"
+
+
+class GitHubError(Exception):
+    """Raised when the GitHub API cannot be queried."""
+
+
+def fetch_json(url, token=None):
+    """GET a JSON URL, returning (data, headers)."""
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode("utf-8")), resp.headers
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise GitHubError("not found: " + url)
+        if exc.code == 403 and exc.headers.get("X-RateLimit-Remaining") == "0":
+            raise GitHubError(
+                "GitHub rate limit hit; pass a token with --token or GITHUB_TOKEN"
+            )
+        raise GitHubError("GitHub API error %s for %s" % (exc.code, url))
+    except urllib.error.URLError as exc:
+        raise GitHubError("cannot reach GitHub: %s" % exc.reason)
+
+
+def next_link(headers):
+    """Return the rel="next" URL from a Link header, or None."""
+    link = headers.get("Link") or ""
+    for part in link.split(","):
+        section = part.split(";")
+        if len(section) == 2 and 'rel="next"' in section[1]:
+            return section[0].strip().strip("<>")
+    return None
+
+
+def iter_repos(user, token=None):
+    """Yield every public repo owned by the user, following pagination."""
+    url = "%s/users/%s/repos?per_page=100&type=owner&sort=full_name" % (API, user)
+    while url:
+        data, headers = fetch_json(url, token)
+        for repo in data:
+            yield repo
+        url = next_link(headers)
+
+
+def has_readme(full_name, token=None):
+    """True when the repo serves a README on its default branch."""
+    req = urllib.request.Request(
+        "%s/repos/%s/readme" % (API, full_name),
+        headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"},
+        method="HEAD",
+    )
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(req, timeout=20):
+            return True
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return False
+        raise GitHubError("GitHub API error %s for %s/readme" % (exc.code, full_name))
+    except urllib.error.URLError as exc:
+        raise GitHubError("cannot reach GitHub: %s" % exc.reason)
+
+
+def lint_repo(repo, check_readme=False, token=None):
+    """Return the findings for one repo dict from the GitHub API."""
+    findings = []
+
+    def add(rule):
+        severity, message = RULES[rule]
+        findings.append(
+            {
+                "repo": repo.get("name", "?"),
+                "rule": rule,
+                "severity": severity,
+                "message": message,
+            }
+        )
+
+    if not (repo.get("description") or "").strip():
+        add("PL001")
+    if not repo.get("topics"):
+        add("PL002")
+    if not repo.get("license"):
+        add("PL003")
+    if repo.get("size", 0) == 0:
+        add("PL004")
+    if check_readme and not has_readme(repo.get("full_name", ""), token):
+        add("PL005")
+    return findings
+
+
+def lint_profile(user, token=None, check_readme=False, include_forks=False):
+    """Audit a whole profile. Returns (repo_count, findings)."""
+    repo_count = 0
+    findings = []
+    for repo in iter_repos(user, token):
+        if repo.get("fork") and not include_forks:
+            continue
+        if repo.get("archived"):
+            continue
+        repo_count += 1
+        findings.extend(lint_repo(repo, check_readme=check_readme, token=token))
+    return repo_count, findings
+
+
+def render_text(user, repo_count, findings):
+    """Render findings as an aligned table plus a one-line summary."""
+    lines = []
+    if findings:
+        width = max(len(f["repo"]) for f in findings)
+        for f in findings:
+            lines.append(
+                "%s  %s  %s  %s"
+                % (f["repo"].ljust(width), f["rule"], f["severity"].ljust(5), f["message"])
+            )
+    clean = repo_count - len({f["repo"] for f in findings})
+    lines.append(
+        "%s: %d repos checked, %d clean, %d findings"
+        % (user, repo_count, clean, len(findings))
+    )
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="profile-lint",
+        description="Audit a GitHub profile's public repos for missing metadata.",
+    )
+    parser.add_argument("user", help="GitHub username to audit")
+    parser.add_argument("--json", action="store_true", help="emit findings as JSON")
+    parser.add_argument(
+        "--token",
+        default=os.environ.get("GITHUB_TOKEN"),
+        help="GitHub token (or set GITHUB_TOKEN)",
+    )
+    parser.add_argument(
+        "--readme",
+        action="store_true",
+        help="also check each repo serves a README (one API call per repo)",
+    )
+    parser.add_argument(
+        "--forks", action="store_true", help="include forked repos (skipped by default)"
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        repo_count, findings = lint_profile(
+            args.user,
+            token=args.token,
+            check_readme=args.readme,
+            include_forks=args.forks,
+        )
+    except GitHubError as exc:
+        print("profile-lint: %s" % exc, file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(findings, indent=2))
+    else:
+        print(render_text(args.user, repo_count, findings))
+    return 1 if findings else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
