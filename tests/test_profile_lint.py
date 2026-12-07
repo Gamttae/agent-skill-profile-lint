@@ -18,6 +18,7 @@ CLEAN_REPO = {
     "topics": ["python"],
     "license": {"spdx_id": "MIT"},
     "size": 42,
+    "default_branch": "main",
     "fork": False,
     "archived": False,
 }
@@ -29,6 +30,7 @@ MESSY_REPO = {
     "topics": [],
     "license": None,
     "size": 0,
+    "default_branch": "main",
     "fork": False,
     "archived": False,
 }
@@ -36,6 +38,10 @@ MESSY_REPO = {
 
 def rules(findings):
     return sorted(f["rule"] for f in findings)
+
+
+def http_error(code, headers=None):
+    return urllib.error.HTTPError("u", code, "err", headers or {}, io.BytesIO(b""))
 
 
 # --- lint_repo: one rule at a time -------------------------------------
@@ -46,46 +52,52 @@ def test_clean_repo_has_no_findings():
 
 def test_missing_description():
     repo = dict(CLEAN_REPO, description=None)
-    assert rules(profile_lint.lint_repo(repo)) == ["PF001"]
+    assert rules(profile_lint.lint_repo(repo)) == ["GH001"]
 
 
 def test_blank_description_counts_as_missing():
     repo = dict(CLEAN_REPO, description="   ")
-    assert rules(profile_lint.lint_repo(repo)) == ["PF001"]
+    assert rules(profile_lint.lint_repo(repo)) == ["GH001"]
 
 
 def test_missing_topics():
     repo = dict(CLEAN_REPO, topics=[])
-    assert rules(profile_lint.lint_repo(repo)) == ["PF002"]
+    assert rules(profile_lint.lint_repo(repo)) == ["GH002"]
 
 
 def test_missing_license():
     repo = dict(CLEAN_REPO, license=None)
-    assert rules(profile_lint.lint_repo(repo)) == ["PF003"]
+    assert rules(profile_lint.lint_repo(repo)) == ["GH003"]
 
 
-def test_empty_repo_is_an_error():
-    findings = profile_lint.lint_repo(dict(CLEAN_REPO, size=0))
-    assert rules(findings) == ["PF004"]
-    assert findings[0]["severity"] == "error"
+def test_size_zero_alone_flags_nothing():
+    # size is whole KB: a repo under 1 KB shows size 0 without being empty.
+    assert profile_lint.lint_repo(dict(CLEAN_REPO, size=0)) == []
 
 
-def test_messy_repo_reports_every_gap():
-    assert rules(profile_lint.lint_repo(MESSY_REPO)) == [
-        "PF001",
-        "PF002",
-        "PF003",
-        "PF004",
-    ]
+# --- repo_is_empty -------------------------------------------------------
+
+def test_repo_is_empty_true_on_409():
+    with mock.patch("urllib.request.urlopen", side_effect=http_error(409)):
+        assert profile_lint.repo_is_empty("octo/messy") is True
 
 
-def test_readme_check_adds_pl005():
-    with mock.patch.object(profile_lint, "has_readme", return_value=False):
-        findings = profile_lint.lint_repo(CLEAN_REPO, check_readme=True)
-    assert rules(findings) == ["PF005"]
+def test_repo_is_empty_false_with_commits():
+    with mock.patch("urllib.request.urlopen", return_value=mock.MagicMock()):
+        assert profile_lint.repo_is_empty("octo/tidy") is False
 
 
-# --- lint_profile: filtering -------------------------------------------
+def test_repo_is_empty_raises_on_other_errors():
+    with mock.patch("urllib.request.urlopen", side_effect=http_error(500)):
+        try:
+            profile_lint.repo_is_empty("octo/x")
+        except profile_lint.GitHubError as exc:
+            assert "500" in str(exc)
+        else:
+            raise AssertionError("expected GitHubError")
+
+
+# --- lint_profile: filtering and confirmations ----------------------------
 
 def fake_iter(repos):
     return lambda user, token=None: iter(repos)
@@ -106,9 +118,83 @@ def test_forks_and_archived_are_skipped():
 def test_forks_included_with_flag():
     repos = [dict(MESSY_REPO, name="a-fork", fork=True)]
     with mock.patch.object(profile_lint, "iter_repos", fake_iter(repos)):
-        count, findings = profile_lint.lint_profile("octo", include_forks=True)
+        with mock.patch.object(profile_lint, "repo_is_empty", return_value=False):
+            count, findings = profile_lint.lint_profile("octo", include_forks=True)
     assert count == 1
-    assert len(findings) == 4
+    assert rules(findings) == ["GH001", "GH002", "GH003"]
+
+
+def test_size_zero_repo_with_commits_gets_no_gh004():
+    # GitHub reports default_branch even for empty repos, so emptiness is
+    # confirmed against the commits endpoint, not size or default_branch.
+    repos = [dict(CLEAN_REPO, size=0)]
+    with mock.patch.object(profile_lint, "iter_repos", fake_iter(repos)):
+        with mock.patch.object(profile_lint, "repo_is_empty", return_value=False):
+            _, findings = profile_lint.lint_profile("octo")
+    assert findings == []
+
+
+def test_confirmed_empty_repo_gets_gh004():
+    repos = [dict(MESSY_REPO)]
+    with mock.patch.object(profile_lint, "iter_repos", fake_iter(repos)):
+        with mock.patch.object(profile_lint, "repo_is_empty", return_value=True):
+            _, findings = profile_lint.lint_profile("octo")
+    assert "GH004" in rules(findings)
+    gh004 = [f for f in findings if f["rule"] == "GH004"][0]
+    assert gh004["severity"] == "error"
+
+
+def test_empty_check_failure_warns_and_continues(capsys):
+    repos = [dict(MESSY_REPO)]
+    with mock.patch.object(profile_lint, "iter_repos", fake_iter(repos)):
+        with mock.patch.object(
+            profile_lint, "repo_is_empty", side_effect=profile_lint.GitHubError("boom")
+        ):
+            _, findings = profile_lint.lint_profile("octo")
+    assert "GH004" not in rules(findings)
+    assert "warning" in capsys.readouterr().err
+
+
+# --- has_readme ------------------------------------------------------------
+
+def test_has_readme_true_on_200():
+    with mock.patch("urllib.request.urlopen", return_value=mock.MagicMock()):
+        assert profile_lint.has_readme("octo/tidy") is True
+
+
+def test_has_readme_false_on_404():
+    with mock.patch("urllib.request.urlopen", side_effect=http_error(404)):
+        assert profile_lint.has_readme("octo/messy") is False
+
+
+def test_has_readme_none_on_api_error():
+    with mock.patch("urllib.request.urlopen", side_effect=http_error(500)):
+        assert profile_lint.has_readme("octo/x") is None
+
+
+def test_has_readme_none_on_network_error():
+    with mock.patch(
+        "urllib.request.urlopen",
+        side_effect=urllib.error.URLError("down"),
+    ):
+        assert profile_lint.has_readme("octo/x") is None
+
+
+def test_readme_check_adds_gh005():
+    repos = [CLEAN_REPO]
+    with mock.patch.object(profile_lint, "iter_repos", fake_iter(repos)):
+        with mock.patch.object(profile_lint, "has_readme", return_value=False):
+            _, findings = profile_lint.lint_profile("octo", check_readme=True)
+    assert rules(findings) == ["GH005"]
+
+
+def test_readme_check_failure_warns_and_continues(capsys):
+    repos = [CLEAN_REPO]
+    with mock.patch.object(profile_lint, "iter_repos", fake_iter(repos)):
+        with mock.patch.object(profile_lint, "has_readme", return_value=None):
+            _, findings = profile_lint.lint_profile("octo", check_readme=True)
+    assert findings == []
+    assert "warning" in capsys.readouterr().err
 
 
 # --- pagination ----------------------------------------------------------
@@ -149,8 +235,7 @@ def test_iter_repos_follows_pages():
 # --- fetch_json errors ----------------------------------------------------
 
 def test_fetch_json_404_raises_github_error():
-    err = urllib.error.HTTPError("u", 404, "nf", {}, io.BytesIO(b""))
-    with mock.patch("urllib.request.urlopen", side_effect=err):
+    with mock.patch("urllib.request.urlopen", side_effect=http_error(404)):
         try:
             profile_lint.fetch_json("https://api.github.com/users/nope/repos")
         except profile_lint.GitHubError as exc:
@@ -160,9 +245,7 @@ def test_fetch_json_404_raises_github_error():
 
 
 def test_rate_limit_message_mentions_token():
-    err = urllib.error.HTTPError(
-        "u", 403, "forbidden", {"X-RateLimit-Remaining": "0"}, io.BytesIO(b"")
-    )
+    err = http_error(403, {"X-RateLimit-Remaining": "0"})
     with mock.patch("urllib.request.urlopen", side_effect=err):
         try:
             profile_lint.fetch_json("https://api.github.com/users/octo/repos")
@@ -172,12 +255,48 @@ def test_rate_limit_message_mentions_token():
             raise AssertionError("expected GitHubError")
 
 
+def test_secondary_rate_limit_mentions_retry_after():
+    err = http_error(403, {"Retry-After": "60"})
+    with mock.patch("urllib.request.urlopen", side_effect=err):
+        try:
+            profile_lint.fetch_json("https://api.github.com/users/octo/repos")
+        except profile_lint.GitHubError as exc:
+            assert "60" in str(exc)
+            assert "secondary" in str(exc)
+        else:
+            raise AssertionError("expected GitHubError")
+
+
+def test_plain_403_reports_api_error():
+    with mock.patch("urllib.request.urlopen", side_effect=http_error(403)):
+        try:
+            profile_lint.fetch_json("https://api.github.com/users/octo/repos")
+        except profile_lint.GitHubError as exc:
+            assert "403" in str(exc)
+            assert "token" not in str(exc)
+        else:
+            raise AssertionError("expected GitHubError")
+
+
+def test_network_failure_reports_unreachable():
+    with mock.patch(
+        "urllib.request.urlopen",
+        side_effect=urllib.error.URLError("connection refused"),
+    ):
+        try:
+            profile_lint.fetch_json("https://api.github.com/users/octo/repos")
+        except profile_lint.GitHubError as exc:
+            assert "cannot reach" in str(exc)
+        else:
+            raise AssertionError("expected GitHubError")
+
+
 # --- output and exit codes -------------------------------------------------
 
 def test_render_text_summary_counts_clean_repos():
     text = profile_lint.render_text("octo", 3, profile_lint.lint_repo(MESSY_REPO))
-    assert "3 repos checked, 2 clean, 4 findings" in text
-    assert "PF001" in text
+    assert "3 repos checked, 2 clean, 3 findings" in text
+    assert "GH001" in text
 
 
 def test_main_clean_profile_exits_zero(capsys):
@@ -189,15 +308,23 @@ def test_main_clean_profile_exits_zero(capsys):
 
 def test_main_messy_profile_exits_one(capsys):
     with mock.patch.object(profile_lint, "iter_repos", fake_iter([MESSY_REPO])):
-        code = profile_lint.main(["octo"])
+        with mock.patch.object(profile_lint, "repo_is_empty", return_value=False):
+            code = profile_lint.main(["octo"])
     assert code == 1
 
 
-def test_main_json_output(capsys):
+def test_main_json_output_has_summary_and_findings(capsys):
     with mock.patch.object(profile_lint, "iter_repos", fake_iter([MESSY_REPO])):
-        profile_lint.main(["octo", "--json"])
-    findings = json.loads(capsys.readouterr().out)
-    assert {f["rule"] for f in findings} == {"PF001", "PF002", "PF003", "PF004"}
+        with mock.patch.object(profile_lint, "repo_is_empty", return_value=False):
+            profile_lint.main(["octo", "--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["summary"] == {
+        "user": "octo",
+        "repos_checked": 1,
+        "repos_clean": 0,
+        "findings": 3,
+    }
+    assert {f["rule"] for f in out["findings"]} == {"GH001", "GH002", "GH003"}
 
 
 def test_main_api_error_exits_two(capsys):
@@ -213,11 +340,23 @@ def test_main_api_error_exits_two(capsys):
 def test_token_env_var_is_used(capsys):
     seen = {}
 
-    def spy(user, token=None):
+    def spy(user, token=None, check_readme=False, include_forks=False):
         seen["token"] = token
-        return iter([])
+        return 0, []
 
-    with mock.patch.object(profile_lint, "iter_repos", side_effect=spy):
+    with mock.patch.object(profile_lint, "lint_profile", side_effect=spy):
         with mock.patch.dict("os.environ", {"GITHUB_TOKEN": "sekrit"}):
             profile_lint.main(["octo"])
     assert seen["token"] == "sekrit"
+
+
+def test_main_passes_forks_and_readme_flags():
+    seen = {}
+
+    def spy(user, token=None, check_readme=False, include_forks=False):
+        seen.update(check_readme=check_readme, include_forks=include_forks)
+        return 0, []
+
+    with mock.patch.object(profile_lint, "lint_profile", side_effect=spy):
+        profile_lint.main(["octo", "--forks", "--readme"])
+    assert seen == {"check_readme": True, "include_forks": True}
