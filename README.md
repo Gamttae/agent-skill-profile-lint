@@ -53,6 +53,8 @@ Options:
   GitHub's 60-requests-per-hour budget, so on a large profile pass
   `--token` / `GITHUB_TOKEN`.
 - `--forks` — include forks (skipped by default).
+- `--include-profile-repo` — also lint the repo named like the user. It is skipped by default because a profile repo
+  conventionally has no About text or topics.
 - `--token` / `GITHUB_TOKEN` — a GitHub token, for private rate
   limits.
 
@@ -61,7 +63,10 @@ is clean, so it works as a CI gate. Exit code `2` means the API
 could not be queried. Per-repo check failures (a flaky README or
 commits probe) print a warning to stderr and skip that check
 instead of killing the scan; GitHub's primary and secondary rate
-limits are reported with the wait time.
+limits are reported with the wait time. Skipped checks are counted: the summary line lists them ("N checks could not run")
+and `--json` has `checks_skipped` and `skipped` in the summary. Without a token, GitHub allows 60 requests per hour, so a
+profile with more than about 60 empty-looking repos can hit the limit; pass `--token`. The exit code still follows
+findings only, so a CI gate can pass while a check was skipped. Read the summary.
 
 ## Rules
 
@@ -82,6 +87,13 @@ repository.
 
 Forks and archived repos are skipped: their metadata belongs to
 the upstream project or to the past.
+
+## Tests
+
+```bash
+pip install pytest
+python -m pytest -q   # 40 tests, no network
+```
 
 ## License
 
