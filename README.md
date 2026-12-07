@@ -21,9 +21,7 @@ Then copy the directory into your agent's skills folder (same `SKILL.md`
 format works in all of them):
 
 ```bash
-cp -r agent-skill-profile-lint ~/.claude/skills/profile-lint   # Claude Code
-cp -r agent-skill-profile-lint ~/.codex/skills/profile-lint    # Codex
-cp -r agent-skill-profile-lint ~/.gemini/skills/profile-lint   # Gemini CLI
+cp -r agent-skill-profile-lint ~/.claude/skills/profile-lint
 ```
 
 Or run it directly, with no install and no dependencies:
@@ -35,50 +33,39 @@ python scripts/profile_lint.py <github-username>
 ## Usage
 
 ```bash
-python scripts/profile_lint.py octocat
+python scripts/profile_lint.py Gamttae
 ```
 
 ```
-old-project     GH001  warn   no description
-empty-shell     GH004  error  repository is empty (no commits)
-octocat: 12 repos checked, 10 clean, 2 findings
+messy-repo      PF001  warn   no description
+messy-repo      PF002  warn   no topics
+empty-repo      PF004  error  repository is empty (no commits)
+Gamttae: 57 repos checked, 55 clean, 3 findings
 ```
 
 Options:
 
-- `--json` — findings as JSON with a summary block, for piping
-  into other tools.
-- `--readme` — also check that each repo serves a README. This
-  costs one API call per repo, and unauthenticated runs share
-  GitHub's 60-requests-per-hour budget, so on a large profile pass
-  `--token` / `GITHUB_TOKEN`.
+- `--json` — findings as JSON, for piping into other tools.
+- `--readme` — also check that each repo serves a README (one API
+  call per repo, slower).
 - `--forks` — include forks (skipped by default).
 - `--token` / `GITHUB_TOKEN` — a GitHub token, for private rate
-  limits.
+  limits. Unauthenticated runs share GitHub's 60-requests-per-hour
+  budget.
 
 Exit code is `1` when any finding exists and `0` when the profile
 is clean, so it works as a CI gate. Exit code `2` means the API
-could not be queried. Per-repo check failures (a flaky README or
-commits probe) print a warning to stderr and skip that check
-instead of killing the scan; GitHub's primary and secondary rate
-limits are reported with the wait time.
+could not be queried.
 
 ## Rules
 
 | Rule | What it catches | Severity |
 | --- | --- | --- |
-| GH001 | Repo has no description | warn |
-| GH002 | Repo has no topics | warn |
-| GH003 | Repo has no license | warn |
-| GH004 | Repo has no commits at all | error |
-| GH005 | Repo serves no README (with `--readme`) | warn |
-
-GH004 deserves a note: the repo list reports size in whole KB, so
-a repo under 1 KB shows size 0 without being empty, and GitHub
-reports a `default_branch` even for repos with no commits.
-profile-lint therefore confirms every size-0 repo against the
-commits endpoint, which answers 409 only for a truly empty
-repository.
+| PF001 | Repo has no description | warn |
+| PF002 | Repo has no topics | warn |
+| PF003 | Repo has no license | warn |
+| PF004 | Repo has no commits at all | error |
+| PF005 | Repo serves no README (with `--readme`) | warn |
 
 Forks and archived repos are skipped: their metadata belongs to
 the upstream project or to the past.
