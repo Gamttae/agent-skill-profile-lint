@@ -24,18 +24,35 @@ import urllib.request
 API = "https://api.github.com"
 
 RULES = {
-    "PF001": ("warn", "no description"),
-    "PF002": ("warn", "no topics"),
-    "PF003": ("warn", "no license"),
-    "PF004": ("error", "repository is empty (no commits)"),
-    "PF005": ("warn", "no README"),
+    "GH001": ("warn", "no description"),
+    "GH002": ("warn", "no topics"),
+    "GH003": ("warn", "no license"),
+    "GH004": ("error", "repository is empty (no commits)"),
+    "GH005": ("warn", "no README"),
 }
 
-USER_AGENT = "profile-lint/0.1.0 (+https://github.com/Gamttae/agent-skill-profile-lint)"
+USER_AGENT = "profile-lint/0.1.1 (+https://github.com/Gamttae/agent-skill-profile-lint)"
 
 
 class GitHubError(Exception):
     """Raised when the GitHub API cannot be queried."""
+
+
+def _check_error_headers(exc, url):
+    """Translate an HTTPError into a GitHubError with a useful message."""
+    if exc.code == 404:
+        return GitHubError("not found: " + url)
+    if exc.code == 403:
+        if exc.headers.get("X-RateLimit-Remaining") == "0":
+            return GitHubError(
+                "GitHub rate limit hit; pass a token with --token or GITHUB_TOKEN"
+            )
+        if exc.headers.get("Retry-After"):
+            return GitHubError(
+                "GitHub secondary rate limit hit; wait %s seconds and retry"
+                % exc.headers["Retry-After"]
+            )
+    return GitHubError("GitHub API error %s for %s" % (exc.code, url))
 
 
 def fetch_json(url, token=None):
@@ -47,13 +64,7 @@ def fetch_json(url, token=None):
         with urllib.request.urlopen(req, timeout=20) as resp:
             return json.loads(resp.read().decode("utf-8")), resp.headers
     except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            raise GitHubError("not found: " + url)
-        if exc.code == 403 and exc.headers.get("X-RateLimit-Remaining") == "0":
-            raise GitHubError(
-                "GitHub rate limit hit; pass a token with --token or GITHUB_TOKEN"
-            )
-        raise GitHubError("GitHub API error %s for %s" % (exc.code, url))
+        raise _check_error_headers(exc, url)
     except urllib.error.URLError as exc:
         raise GitHubError("cannot reach GitHub: %s" % exc.reason)
 
@@ -78,8 +89,38 @@ def iter_repos(user, token=None):
         url = next_link(headers)
 
 
+def repo_is_empty(full_name, token=None):
+    """True when the repo has no commits.
+
+    The repo list reports size in whole KB, so a repo with less than
+    1 KB of content shows size 0 without being empty, and GitHub
+    reports default_branch even for repos with no commits. The only
+    reliable emptiness signal is the commits endpoint, which answers
+    409 for an empty repository.
+    """
+    req = urllib.request.Request(
+        "%s/repos/%s/commits?per_page=1" % (API, full_name),
+        headers={"User-Agent": USER_AGENT},
+    )
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(req, timeout=20):
+            return False
+    except urllib.error.HTTPError as exc:
+        if exc.code == 409:
+            return True
+        raise _check_error_headers(exc, full_name + " commits")
+    except urllib.error.URLError as exc:
+        raise GitHubError("cannot reach GitHub: %s" % exc.reason)
+
+
 def has_readme(full_name, token=None):
-    """True when the repo serves a README on its default branch."""
+    """True when the repo serves a README on its default branch.
+
+    Returns None when the check itself fails (API error), so the
+    caller can warn and continue the scan instead of dying.
+    """
     req = urllib.request.Request(
         "%s/repos/%s/readme" % (API, full_name),
         headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"},
@@ -93,13 +134,18 @@ def has_readme(full_name, token=None):
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return False
-        raise GitHubError("GitHub API error %s for %s/readme" % (exc.code, full_name))
-    except urllib.error.URLError as exc:
-        raise GitHubError("cannot reach GitHub: %s" % exc.reason)
+        return None
+    except urllib.error.URLError:
+        return None
 
 
-def lint_repo(repo, check_readme=False, token=None):
-    """Return the findings for one repo dict from the GitHub API."""
+def lint_repo(repo):
+    """Return the findings for one repo dict from the GitHub API.
+
+    The empty-repo rule (GH004) is not decided here: size alone
+    cannot tell an empty repo from a tiny one, so lint_profile
+    confirms size-0 repos against the commits endpoint.
+    """
     findings = []
 
     def add(rule):
@@ -114,15 +160,11 @@ def lint_repo(repo, check_readme=False, token=None):
         )
 
     if not (repo.get("description") or "").strip():
-        add("PF001")
+        add("GH001")
     if not repo.get("topics"):
-        add("PF002")
+        add("GH002")
     if not repo.get("license"):
-        add("PF003")
-    if repo.get("size", 0) == 0:
-        add("PF004")
-    if check_readme and not has_readme(repo.get("full_name", ""), token):
-        add("PF005")
+        add("GH003")
     return findings
 
 
@@ -136,7 +178,45 @@ def lint_profile(user, token=None, check_readme=False, include_forks=False):
         if repo.get("archived"):
             continue
         repo_count += 1
-        findings.extend(lint_repo(repo, check_readme=check_readme, token=token))
+        findings.extend(lint_repo(repo))
+        if repo.get("size", 0) == 0:
+            try:
+                empty = repo_is_empty(repo.get("full_name", ""), token)
+            except GitHubError as exc:
+                print(
+                    "profile-lint: warning: could not check %s for commits: %s"
+                    % (repo.get("name", "?"), exc),
+                    file=sys.stderr,
+                )
+                empty = False
+            if empty:
+                severity, message = RULES["GH004"]
+                findings.append(
+                    {
+                        "repo": repo.get("name", "?"),
+                        "rule": "GH004",
+                        "severity": severity,
+                        "message": message,
+                    }
+                )
+        if check_readme:
+            readme = has_readme(repo.get("full_name", ""), token)
+            if readme is None:
+                print(
+                    "profile-lint: warning: README check failed for %s"
+                    % repo.get("name", "?"),
+                    file=sys.stderr,
+                )
+            elif not readme:
+                severity, message = RULES["GH005"]
+                findings.append(
+                    {
+                        "repo": repo.get("name", "?"),
+                        "rule": "GH005",
+                        "severity": severity,
+                        "message": message,
+                    }
+                )
     return repo_count, findings
 
 
@@ -156,6 +236,16 @@ def render_text(user, repo_count, findings):
         % (user, repo_count, clean, len(findings))
     )
     return "\n".join(lines)
+
+
+def summary_dict(user, repo_count, findings):
+    """Machine-readable summary for --json output."""
+    return {
+        "user": user,
+        "repos_checked": repo_count,
+        "repos_clean": repo_count - len({f["repo"] for f in findings}),
+        "findings": len(findings),
+    }
 
 
 def main(argv=None):
@@ -192,7 +282,15 @@ def main(argv=None):
         return 2
 
     if args.json:
-        print(json.dumps(findings, indent=2))
+        print(
+            json.dumps(
+                {
+                    "summary": summary_dict(args.user, repo_count, findings),
+                    "findings": findings,
+                },
+                indent=2,
+            )
+        )
     else:
         print(render_text(args.user, repo_count, findings))
     return 1 if findings else 0
