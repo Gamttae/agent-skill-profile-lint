@@ -323,6 +323,8 @@ def test_main_json_output_has_summary_and_findings(capsys):
         "repos_checked": 1,
         "repos_clean": 0,
         "findings": 3,
+        "checks_skipped": 0,
+        "skipped": [],
     }
     assert {f["rule"] for f in out["findings"]} == {"GH001", "GH002", "GH003"}
 
@@ -340,7 +342,7 @@ def test_main_api_error_exits_two(capsys):
 def test_token_env_var_is_used(capsys):
     seen = {}
 
-    def spy(user, token=None, check_readme=False, include_forks=False):
+    def spy(user, token=None, check_readme=False, include_forks=False, **kw):
         seen["token"] = token
         return 0, []
 
@@ -353,10 +355,58 @@ def test_token_env_var_is_used(capsys):
 def test_main_passes_forks_and_readme_flags():
     seen = {}
 
-    def spy(user, token=None, check_readme=False, include_forks=False):
+    def spy(user, token=None, check_readme=False, include_forks=False, **kw):
         seen.update(check_readme=check_readme, include_forks=include_forks)
         return 0, []
 
     with mock.patch.object(profile_lint, "lint_profile", side_effect=spy):
         profile_lint.main(["octo", "--forks", "--readme"])
     assert seen == {"check_readme": True, "include_forks": True}
+
+
+# --- v0.2.0 additions ------------------------------------------------------
+
+def test_version_matches_pyproject_and_user_agent():
+    toml = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text()
+    assert 'version = "%s"' % profile_lint.VERSION in toml
+    assert profile_lint.USER_AGENT.startswith("profile-lint/" + profile_lint.VERSION + " ")
+
+
+def test_next_link_ignores_extra_params_and_spacing():
+    class Headers(dict):
+        pass
+
+    h = Headers(Link='<https://api.github.com/x?page=2>; rel="next"; title="more", <https://api.github.com/x?page=9>; rel="last"')
+    assert profile_lint.next_link(h) == "https://api.github.com/x?page=2"
+    h = Headers(Link='<https://api.github.com/x?page=1>; rel="prev"')
+    assert profile_lint.next_link(h) is None
+
+
+def test_skipped_checks_are_reported_in_text_and_json(capsys):
+    repos = [dict(MESSY_REPO, name="shaky")]
+    with mock.patch.object(profile_lint, "iter_repos", fake_iter(repos)):
+        with mock.patch.object(
+            profile_lint, "repo_is_empty", side_effect=profile_lint.GitHubError("limit")
+        ):
+            profile_lint.main(["octo"])
+            text = capsys.readouterr().out
+            profile_lint.main(["octo", "--json"])
+            data = json.loads(capsys.readouterr().out)
+    assert "1 checks could not run (shaky: GH004)" in text
+    assert data["summary"]["checks_skipped"] == 1
+    assert data["summary"]["skipped"] == ["shaky: GH004"]
+
+
+def test_no_skipped_line_when_everything_ran():
+    assert "could not run" not in profile_lint.render_text("octo", 1, [])
+    assert profile_lint.summary_dict("octo", 1, [])["checks_skipped"] == 0
+
+
+def test_profile_repo_is_skipped_unless_asked():
+    repos = [dict(MESSY_REPO, name="octo"), CLEAN_REPO]
+    with mock.patch.object(profile_lint, "iter_repos", fake_iter(repos)):
+        with mock.patch.object(profile_lint, "repo_is_empty", return_value=False):
+            count, findings = profile_lint.lint_profile("Octo")
+            count2, findings2 = profile_lint.lint_profile("octo", include_profile_repo=True)
+    assert count == 1 and findings == []
+    assert count2 == 2 and findings2
